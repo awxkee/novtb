@@ -5,7 +5,8 @@ novtb provides a lightweight, brute-force data-parallel execution model with sup
 # Features
 
 - Parallel iteration over chunked data; threads take blocks of work from a shared cursor, so a thread that finishes early picks up what is left
-- Explicit thread count with core affinity; worker threads are shared by the process and reused between calls
+- Explicit thread count; a pool keeps its worker threads and reuses them for every call
+- Optional core affinity for worker threads
 - Simple API without complex task graphs or scheduling overhead
 
 # Some examples

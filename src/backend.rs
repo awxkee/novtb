@@ -29,268 +29,446 @@
 
 //! Where lanes run. Every parallel entry point hands the backend one
 //! type-erased lane callback and a lane count; lane 0 runs on the calling
-//! thread and the rest are offered to worker threads.
+//! thread and the rest are offered to the worker threads of a [`Workers`].
 //!
-//! Workers are a process-wide set of threads, pinned round-robin to a core
-//! where the target has core affinity. They start on demand, are reused by
-//! every [`ThreadPool`] and exit after a few seconds of idling. Chunk and
-//! range callers can take back lanes that no worker has started. Explicit
-//! `parallel_for` calls dispatch every non-caller lane to a worker.
+//! There are two kinds of [`Workers`]:
+//!
+//! - One per owning [`ThreadPool`]: up to a fixed number of threads, started
+//!   as calls need them and kept until the pool is dropped.
+//! - One for the whole process, behind [`ThreadPool::shared`]: threads start
+//!   on demand, serve every shared pool and exit after a few seconds of
+//!   idling.
+//!
+//! Chunk and range callers take back lanes that no worker has started, so
+//! they never wait on a busy worker. `parallel_for` leaves every lane but
+//! its own to workers when there are enough free ones, so that lanes may
+//! wait for one another; otherwise it behaves like chunk and range callers.
+//!
+//! The process-wide set grows with what calls from outside ask for. Calls
+//! made inside a lane stop adding to it at a limit, and their lanes keep no
+//! more workers than that limit busy.
 //!
 //! Where threads cannot be spawned (wasm without thread support), every
 //! lane runs on the calling thread, in order.
 //!
 //! [`ThreadPool`]: crate::ThreadPool
+//! [`ThreadPool::shared`]: crate::ThreadPool::shared
+
+use crate::pinning::{self, Pinning};
+use std::any::Any;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Lane callback, called once with every index in `0..lanes`.
 pub(crate) type Lane<'a> = &'a (dyn Fn(usize) + Sync + 'a);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneMode {
-    Shared,
+    /// The caller runs the lanes that no worker has started.
+    Reclaimable,
+    /// Every lane but the caller's goes to a worker, if enough are free.
     Dedicated,
 }
 
-mod imp {
-    use super::{Lane, LaneMode};
-    use std::any::Any;
-    use std::cell::Cell;
-    use std::collections::VecDeque;
-    use std::io::ErrorKind;
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex, MutexGuard};
-    use std::time::Duration;
+/// How long a worker of the process-wide set stays parked before it exits.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// How long a worker stays parked without work before it exits.
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+thread_local! {
+    /// Set while this thread runs a lane, on workers and callers alike.
+    static IN_LANE: Cell<bool> = const { Cell::new(false) };
+}
 
-    thread_local! {
-        /// Set while this thread runs a lane, on workers and callers alike.
-        static IN_LANE: Cell<bool> = const { Cell::new(false) };
-    }
+/// Set once the target turned out to have no threads to spawn.
+static NO_THREADS: AtomicBool = AtomicBool::new(false);
 
-    /// Set once the target turned out to have no threads to spawn.
-    static NO_THREADS: AtomicBool = AtomicBool::new(false);
+/// The process-wide workers.
+static SHARED: Workers = Workers::new(None);
 
-    static STATE: Mutex<State> = Mutex::new(State {
-        queue: VecDeque::new(),
-        workers: 0,
-        busy: 0,
-        idle: 0,
-    });
-    /// Signalled when lanes are queued; workers park here.
-    static WORK: Condvar = Condvar::new();
+/// Which workers a call uses.
+#[derive(Clone, Copy)]
+pub(crate) enum Pool<'a> {
+    Shared,
+    Owned(&'a Arc<Workers>),
+}
+
+/// What an owning pool was built with.
+pub(crate) struct Fixed {
+    /// Worker threads, the calling thread not included.
+    pub(crate) threads: usize,
+    pub(crate) pinning: Pinning,
+    pub(crate) stack_size: Option<usize>,
+}
+
+/// A queue of lanes and the threads that run them.
+pub(crate) struct Workers {
+    state: Mutex<State>,
+    /// Signalled when lanes are queued or on shutdown; workers park here.
+    work: Condvar,
     /// Signalled when a job's last lane finishes; callers park here.
-    static DONE: Condvar = Condvar::new();
+    done: Condvar,
+    /// `None` for the process-wide set, which grows on demand.
+    fixed: Option<Fixed>,
+}
 
-    struct State {
-        queue: VecDeque<Task>,
-        /// Live worker threads.
-        workers: usize,
-        /// Workers executing a task.
-        busy: usize,
-        /// Workers parked on `WORK`.
-        idle: usize,
-    }
+struct State {
+    /// Lanes of calls that made sure of a free worker for each of them.
+    /// Workers take these first, in order.
+    owed: VecDeque<Task>,
+    /// Lanes that nobody started a worker for; their callers run the ones
+    /// no worker gets to.
+    spare: VecDeque<Task>,
+    /// Live worker threads.
+    workers: usize,
+    /// Workers executing a task.
+    busy: usize,
+    /// Workers executing a lane of a call that was made inside a lane.
+    busy_nested: usize,
+    /// Workers parked on `work`.
+    idle: usize,
+    /// Workers leave once the queue is empty.
+    shutdown: bool,
+    /// Threads of an owning pool, joined when it is dropped.
+    handles: Vec<JoinHandle<()>>,
+}
 
-    /// One `run_lanes` call. Lives on the caller's stack: the caller does not
-    /// return or unwind before `remaining` reaches zero, and a lane never touches the
-    /// job after its own decrement.
-    struct Job {
-        lane: *const (dyn Fn(usize) + Sync),
-        remaining: AtomicUsize,
-        panic: Mutex<Option<Box<dyn Any + Send>>>,
-    }
+/// One `run_lanes` call. Lives on the caller's stack: the caller does not
+/// return or unwind before `remaining` reaches zero, and a lane never touches
+/// the job after its own decrement.
+struct Job {
+    lane: *const (dyn Fn(usize) + Sync),
+    remaining: AtomicUsize,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
 
-    struct Task {
-        job: *const Job,
-        index: usize,
-    }
+struct Task {
+    job: *const Job,
+    index: usize,
+    /// Whether the call was made inside a lane.
+    nested: bool,
+}
 
-    // SAFETY: a task only reaches the `Sync` lane callback and the job's
-    // atomics/mutex, all of which outlive it (see `Job`).
-    unsafe impl Send for Task {}
+// SAFETY: a task only reaches the `Sync` lane callback and the job's
+// atomics/mutex, all of which outlive it (see `Job`).
+unsafe impl Send for Task {}
 
-    impl Task {
-        fn run(&self) {
-            // SAFETY: the job is alive until its `remaining` hits zero, which
-            // cannot happen before this task calls `finish`.
-            let job = unsafe { &*self.job };
-            let lane = unsafe { &*job.lane };
-            let nested = IN_LANE.replace(true);
-            let result = catch_unwind(AssertUnwindSafe(|| lane(self.index)));
-            IN_LANE.set(nested);
-            // Nothing may unwind between here and the decrement: the caller
-            // would wait forever, or leave while workers still use the job.
-            if let Err(payload) = result {
-                let mut first = job.panic.lock().unwrap_or_else(|e| e.into_inner());
-                if first.is_none() {
-                    *first = Some(payload);
-                } else {
-                    drop(first);
-                    discard(payload);
-                }
+impl Task {
+    fn run(&self) {
+        // SAFETY: the job is alive until its `remaining` hits zero, which
+        // cannot happen before this task calls `finish`.
+        let job = unsafe { &*self.job };
+        let lane = unsafe { &*job.lane };
+        let nested = IN_LANE.replace(true);
+        let result = catch_unwind(AssertUnwindSafe(|| lane(self.index)));
+        IN_LANE.set(nested);
+        // Nothing may unwind between here and the decrement: the caller
+        // would wait forever, or leave while workers still use the job.
+        if let Err(payload) = result {
+            let mut first = job.panic.lock().unwrap_or_else(|e| e.into_inner());
+            if first.is_none() {
+                *first = Some(payload);
+            } else {
+                drop(first);
+                discard(payload);
             }
         }
+    }
 
-        /// Marks this lane finished and returns whether it was the last one.
-        fn finish(self) -> bool {
-            // SAFETY: the job is alive until this decrement. It must not be
-            // accessed again after the decrement.
-            unsafe { (*self.job).remaining.fetch_sub(1, Ordering::Release) == 1 }
+    /// Marks this lane finished and returns whether it was the last one.
+    fn finish(self) -> bool {
+        // SAFETY: the job is alive until this decrement. It must not be
+        // accessed again after the decrement.
+        unsafe { (*self.job).remaining.fetch_sub(1, Ordering::Release) == 1 }
+    }
+}
+
+/// Drops a panic payload that is not going to be re-raised. A payload
+/// may panic in its own destructor; that panic is dropped the same way.
+fn discard(payload: Box<dyn Any + Send>) {
+    if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(again);
+    }
+}
+
+/// How many workers of the process-wide set may be busy with lanes from
+/// calls made inside a lane, and the size from which such calls stop adding
+/// workers. Calls from outside are not limited: what they ask for is bounded
+/// by their own thread counts.
+fn nested_worker_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| pinning::allowed_parallelism().saturating_mul(4).max(64))
+}
+
+impl Pool<'_> {
+    fn workers(&self) -> &Workers {
+        match self {
+            Pool::Shared => &SHARED,
+            Pool::Owned(workers) => workers,
         }
     }
 
-    /// Drops a panic payload that is not going to be re-raised. A payload
-    /// may panic in its own destructor; that panic is dropped the same way.
-    fn discard(payload: Box<dyn Any + Send>) {
-        if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-            std::mem::forget(again);
+    /// Starts one worker thread.
+    fn spawn(&self, state: &mut State) -> io::Result<()> {
+        let builder = std::thread::Builder::new().name("novtb-worker".to_string());
+        // A thread starts with the affinity of the one that starts it, and
+        // this one may be a worker pinned to a single core.
+        let inherited = pinning::unpinned();
+        match *self {
+            Pool::Shared => {
+                let pinning = pinning::shared();
+                builder.spawn(move || SHARED.work(pinning, inherited, Some(IDLE_TIMEOUT)))?;
+            }
+            Pool::Owned(workers) => {
+                let fixed = workers.fixed.as_ref().expect("an owning pool is fixed");
+                let builder = match fixed.stack_size {
+                    Some(size) => builder.stack_size(size),
+                    None => builder,
+                };
+                let (pinning, workers) = (fixed.pinning, Arc::clone(workers));
+                state
+                    .handles
+                    .push(builder.spawn(move || workers.work(pinning, inherited, None))?);
+            }
+        }
+        state.workers += 1;
+        Ok(())
+    }
+
+    /// Makes workers available for `queued` more lanes, as far as this kind
+    /// of pool goes, and settles whether the caller may leave them all to
+    /// workers. Returns whether the lanes go to the `owed` queue. Fails when
+    /// a call that is owed threads cannot have them.
+    fn provision(&self, state: &mut State, queued: usize, mode: &mut LaneMode) -> io::Result<bool> {
+        let fixed = self.workers().fixed.as_ref();
+        let nested = IN_LANE.get();
+        // `owed` lanes are taken first and in order, so with a free worker
+        // for each of them and each of these, every one gets a thread.
+        let promised = state.owed.len() + queued;
+        let (target, limit) = match fixed {
+            // Up to the pool's size, and no more than there is work for.
+            Some(fixed) => (promised + state.spare.len(), fixed.threads),
+            // Nested chunk and range calls share the workers that exist.
+            None if nested && *mode == LaneMode::Reclaimable => (0, 0),
+            // Workers started for a nested `parallel_for` go on to run other
+            // queued lanes, which may call `parallel_for` again, so without
+            // a limit the set grows with every level of nesting.
+            None if nested => (promised, nested_worker_limit()),
+            // Every call from outside gets workers for its lanes, including
+            // when earlier callbacks are still busy. Lanes left behind by
+            // nested calls are not counted, or a small call would start the
+            // workers that those calls were refused.
+            None => (promised, usize::MAX),
+        };
+        while state.workers - state.busy < target && state.workers < limit {
+            if let Err(error) = self.spawn(state) {
+                if error.kind() == ErrorKind::Unsupported {
+                    // No threads here, now or later.
+                    NO_THREADS.store(true, Ordering::Relaxed);
+                } else if fixed.is_none() && !nested && *mode == LaneMode::Dedicated {
+                    return Err(error);
+                }
+                // An owning pool tries again with its next call.
+                break;
+            }
+        }
+        // Short of a worker each, the caller has to be able to run its
+        // lanes itself. So it does when the workers it would use are ones
+        // that calls from outside started beyond the limit.
+        let short = state.workers - state.busy < promised;
+        let over = fixed.is_none() && nested && state.workers > nested_worker_limit();
+        if short || over {
+            *mode = LaneMode::Reclaimable;
+        }
+        Ok(*mode == LaneMode::Dedicated || (fixed.is_none() && !nested))
+    }
+}
+
+impl State {
+    fn queue(&mut self, owed: bool) -> &mut VecDeque<Task> {
+        if owed {
+            &mut self.owed
+        } else {
+            &mut self.spare
+        }
+    }
+}
+
+impl Workers {
+    pub(crate) const fn new(fixed: Option<Fixed>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                owed: VecDeque::new(),
+                spare: VecDeque::new(),
+                workers: 0,
+                busy: 0,
+                busy_nested: 0,
+                idle: 0,
+                shutdown: false,
+                handles: Vec::new(),
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            fixed,
         }
     }
 
-    fn state() -> MutexGuard<'static, State> {
+    fn state(&self) -> MutexGuard<'_, State> {
         // Nothing panics while holding the lock, lanes run outside of it.
-        STATE.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Pins the calling worker to the next core of the ring.
-    #[cfg(not(target_family = "wasm"))]
-    fn pin_to_core() {
-        use std::sync::OnceLock;
-        static CORE_RING_INDEX: AtomicUsize = AtomicUsize::new(0);
-        static CORES: OnceLock<Vec<core_affinity::CoreId>> = OnceLock::new();
-        // Miri has no affinity syscalls.
-        if cfg!(miri) {
-            return;
-        }
-        let cores = CORES.get_or_init(|| core_affinity::get_core_ids().unwrap_or_default());
-        if !cores.is_empty() {
-            let offset = CORE_RING_INDEX.fetch_add(1, Ordering::Relaxed);
-            core_affinity::set_for_current(cores[offset % cores.len()]);
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn pin_to_core() {}
-
-    fn worker_loop() {
-        pin_to_core();
-        let mut state = state();
+    /// Body of a worker thread.
+    fn work(&self, pinning: Pinning, inherited: pinning::Unpinned, idle_timeout: Option<Duration>) {
+        pinning::apply(pinning, inherited);
+        // Lanes of nested calls keep only so many workers of the
+        // process-wide set busy. The rest stay free for calls from outside,
+        // which would otherwise start a new worker every time.
+        let nested_limit = match self.fixed {
+            Some(_) => usize::MAX,
+            None => nested_worker_limit(),
+        };
+        let mut state = self.state();
         loop {
-            if let Some(task) = state.queue.pop_front() {
+            let mut task = state.owed.pop_front();
+            if task.is_none() && state.busy_nested < nested_limit {
+                task = state.spare.pop_front();
+            }
+            if let Some(task) = task {
                 state.busy += 1;
+                state.busy_nested += task.nested as usize;
                 drop(state);
                 task.run();
-                state = self::state();
+                state = self.state();
                 state.busy -= 1;
+                state.busy_nested -= task.nested as usize;
                 if task.finish() {
-                    DONE.notify_all();
+                    self.done.notify_all();
                 }
                 continue;
             }
+            if state.shutdown {
+                state.workers -= 1;
+                return;
+            }
             state.idle += 1;
-            let (guard, timeout) = WORK
-                .wait_timeout(state, IDLE_TIMEOUT)
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
+            let timed_out;
+            (state, timed_out) = match idle_timeout {
+                Some(timeout) => {
+                    let (state, result) = self
+                        .work
+                        .wait_timeout(state, timeout)
+                        .unwrap_or_else(|e| e.into_inner());
+                    (state, result.timed_out())
+                }
+                None => (
+                    self.work.wait(state).unwrap_or_else(|e| e.into_inner()),
+                    false,
+                ),
+            };
             state.idle -= 1;
-            if timeout.timed_out() && state.queue.is_empty() {
+            let nothing_to_take = state.owed.is_empty()
+                && (state.spare.is_empty() || state.busy_nested >= nested_limit);
+            if timed_out && nothing_to_take {
                 state.workers -= 1;
                 return;
             }
         }
     }
 
-    pub(crate) fn run_lanes(lanes: usize, mut mode: LaneMode, lane: Lane<'_>) {
-        if lanes <= 1 || NO_THREADS.load(Ordering::Relaxed) {
-            (0..lanes.max(1)).for_each(lane);
-            return;
-        }
-        // SAFETY: only erases the borrow's lifetime. Every lane has finished
-        // before this function returns or unwinds, so the callback and its
-        // captures outlive all uses.
-        let lane = unsafe {
-            std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync)>(
-                lane,
-            )
+    /// Stops and joins the threads of an owning pool. No call is running:
+    /// calls borrow the pool.
+    pub(crate) fn shut_down(&self) {
+        let handles = {
+            let mut state = self.state();
+            state.shutdown = true;
+            std::mem::take(&mut state.handles)
         };
-        let job = Job {
-            lane,
-            remaining: AtomicUsize::new(lanes),
-            panic: Mutex::new(None),
-        };
-        let queued = lanes - 1;
-
-        let mut state = state();
-        // Reserve before starting workers or publishing pointers to `job`.
-        state.queue.reserve(queued);
-        let wake = queued.min(state.idle);
-        // Explicit lanes can wait for one another. Ensure there are workers
-        // for their tasks, including when earlier callbacks are still busy.
-        // Nested chunk and range calls can share existing workers.
-        if mode == LaneMode::Dedicated || !IN_LANE.get() {
-            let needed = state.queue.len() + queued;
-            while state.workers - state.busy < needed {
-                match std::thread::Builder::new()
-                    .name("novtb-worker".to_string())
-                    .spawn(worker_loop)
-                {
-                    Ok(_) => state.workers += 1,
-                    Err(error) if error.kind() == ErrorKind::Unsupported => {
-                        // No threads here, now or later. The caller takes
-                        // back every lane below and never waits.
-                        NO_THREADS.store(true, Ordering::Relaxed);
-                        mode = LaneMode::Shared;
-                        break;
-                    }
-                    Err(error) if mode == LaneMode::Dedicated => {
-                        drop(state);
-                        panic!("failed to spawn novtb worker: {error}");
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        // Queued last: from here on only the lanes themselves can panic,
-        // and those are caught, so this call always waits for all of them.
-        state
-            .queue
-            .extend((1..lanes).map(|index| Task { job: &job, index }));
-        drop(state);
-        for _ in 0..wake {
-            WORK.notify_one();
-        }
-
-        let caller = Task {
-            job: &job,
-            index: 0,
-        };
-        caller.run();
-        caller.finish();
-
-        let mut state = self::state();
-        while job.remaining.load(Ordering::Acquire) != 0 {
-            if mode == LaneMode::Shared {
-                let own = state.queue.iter().position(|t| std::ptr::eq(t.job, &job));
-                if let Some(task) = own.and_then(|at| state.queue.remove(at)) {
-                    drop(state);
-                    task.run();
-                    task.finish();
-                    state = self::state();
-                    continue;
-                }
-            }
-            state = DONE.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(state);
-
-        let payload = job.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(payload) = payload {
-            resume_unwind(payload);
+        self.work.notify_all();
+        for handle in handles {
+            // Workers do not panic: lanes run under `catch_unwind`.
+            let _ = handle.join();
         }
     }
 }
 
-pub(crate) use imp::run_lanes;
+pub(crate) fn run_lanes(pool: Pool<'_>, lanes: usize, mut mode: LaneMode, lane: Lane<'_>) {
+    if lanes <= 1 || NO_THREADS.load(Ordering::Relaxed) {
+        (0..lanes.max(1)).for_each(lane);
+        return;
+    }
+    // SAFETY: only erases the borrow's lifetime. Every lane has finished
+    // before this function returns or unwinds, so the callback and its
+    // captures outlive all uses.
+    let lane = unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync)>(
+            lane,
+        )
+    };
+    let job = Job {
+        lane,
+        remaining: AtomicUsize::new(lanes),
+        panic: Mutex::new(None),
+    };
+    let queued = lanes - 1;
+    let workers = pool.workers();
+
+    let mut state = workers.state();
+    // Reserve before starting workers or publishing pointers to `job`.
+    state.owed.reserve(queued);
+    state.spare.reserve(queued);
+    let wake = queued.min(state.idle);
+    let owed = match pool.provision(&mut state, queued, &mut mode) {
+        Ok(owed) => owed,
+        Err(error) => {
+            drop(state);
+            panic!("failed to spawn novtb worker: {error}");
+        }
+    };
+    // Queued last: from here on only the lanes themselves can panic,
+    // and those are caught, so this call always waits for all of them.
+    let nested = IN_LANE.get();
+    state.queue(owed).extend((1..lanes).map(|index| Task {
+        job: &job,
+        index,
+        nested,
+    }));
+    drop(state);
+    for _ in 0..wake {
+        workers.work.notify_one();
+    }
+
+    let caller = Task {
+        job: &job,
+        index: 0,
+        nested,
+    };
+    caller.run();
+    caller.finish();
+
+    let mut state = workers.state();
+    while job.remaining.load(Ordering::Acquire) != 0 {
+        if mode == LaneMode::Reclaimable {
+            let queue = state.queue(owed);
+            let own = queue.iter().position(|t| std::ptr::eq(t.job, &job));
+            if let Some(task) = own.and_then(|at| queue.remove(at)) {
+                drop(state);
+                task.run();
+                task.finish();
+                state = workers.state();
+                continue;
+            }
+        }
+        state = workers.done.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(state);
+
+    let payload = job.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(payload) = payload {
+        resume_unwind(payload);
+    }
+}

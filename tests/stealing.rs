@@ -115,10 +115,7 @@ fn range_covers_everything_and_contexts_are_per_thread() {
 
 #[test]
 fn nested_calls_finish() {
-    // Three levels deep, every inner `parallel_for` gets its own workers, so
-    // the thread count grows with the cube of the pool size. Kept small:
-    // on wasm each thread's stack comes out of a 1 GiB memory.
-    let pool = ThreadPool::new(3);
+    let pool = ThreadPool::new(8);
     let total = AtomicUsize::new(0);
     parallel_range(&pool, 32, |_| {
         let mut inner = [0u8; 100];
@@ -130,7 +127,7 @@ fn nested_calls_finish() {
         });
         assert!(inner.iter().all(|&v| v == 1));
     });
-    assert_eq!(total.load(Ordering::Relaxed), 32 * 100 * 3);
+    assert_eq!(total.load(Ordering::Relaxed), 32 * 100 * 8);
 }
 
 #[test]

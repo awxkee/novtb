@@ -65,7 +65,7 @@ where
         F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
     {
         let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
-        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
+        steal::drive_zip(pool, slice, chunk_size, self.other, make_context, f);
     }
 }
 
@@ -125,7 +125,7 @@ where
         F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
     {
         let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
-        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
+        steal::drive_zip(pool, slice, chunk_size, self.other, make_context, f);
     }
 }
 
@@ -180,7 +180,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn pool(n: usize) -> ThreadPool {
-        ThreadPool { amount: n }
+        ThreadPool::new(n)
     }
 
     /// Collect (chunk_index, chunk_value, paired_item) for every invocation of

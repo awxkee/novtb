@@ -62,7 +62,7 @@ fn concurrent_callers_share_workers() {
     std::thread::scope(|s| {
         for t in 0..8u64 {
             s.spawn(move || {
-                let pool = ThreadPool::new(4);
+                let pool = ThreadPool::shared(4);
                 for round in 0..200u64 {
                     let mut data = vec![0u64; 257];
                     data.tb_par_chunks_mut(4)
@@ -89,7 +89,7 @@ fn small_pools_on_different_threads_each_get_their_worker() {
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
-                    ThreadPool::new(2).parallel_for(|_| {
+                    ThreadPool::shared(2).parallel_for(|_| {
                         gate.wait();
                     })
                 });
@@ -106,9 +106,9 @@ fn nested_parallel_for_lanes_can_wait_for_each_other() {
     within(20, || {
         let outer_gate = std::sync::Barrier::new(2);
         let inner_gate = std::sync::Barrier::new(8);
-        ThreadPool::new(2).parallel_for(|index| {
+        ThreadPool::shared(2).parallel_for(|index| {
             if index == 0 {
-                ThreadPool::new(8).parallel_for(|_| {
+                ThreadPool::shared(8).parallel_for(|_| {
                     inner_gate.wait();
                 });
             }

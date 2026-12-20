@@ -16,6 +16,9 @@ rust-version = "1.85.0"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 core_affinity = "0.8"
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [package.metadata.docs.rs]
 # To build locally:
 # RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features --no-deps --open --manifest-path ./Cargo.toml
