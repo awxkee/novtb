@@ -32,6 +32,55 @@ jobs:
       - run: RUSTFLAGS="-C target-feature=+avx2,+f16c" cargo build --target x86_64-unknown-linux-gnu
       - run: cargo build --target armv7-unknown-linux-gnueabi
 
+  test:
+    name: Test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+
+  test-wasm:
+    name: Test WASM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-wasip1,wasm32-wasip1-threads
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      # No threads: every lane runs on the calling thread.
+      - run: cargo test --target wasm32-wasip1
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run
+      # Real worker threads. wasmtime dropped wasi-threads, so Node runs it.
+      # The memory is sized up front: in V8, growing a shared memory on one
+      # thread can trap another thread that has not seen the new size yet.
+      - run: cargo test --target wasm32-wasip1-threads
+        env:
+          CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER: node --no-warnings .github/wasi-threads.mjs
+          CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS: -C link-arg=--initial-memory=536870912
+          NOVTB_EXPECT_THREADS: 1
+      # The web target, loaded with no imports at all.
+      - run: cargo build --example wasm_smoke --target wasm32-unknown-unknown
+      - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/debug/examples/wasm_smoke.wasm
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo build
+
   clippy:
     name: Clippy
     strategy:
@@ -42,7 +91,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup component add clippy
-      - run: cargo clippy --all-features -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
 
   clippy-wasm:
     name: Clippy WASM
@@ -52,4 +101,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup target add wasm32-unknown-unknown
       - run: rustup component add clippy
-      - run: cargo clippy --target wasm32-unknown-unknown --all-features -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
