@@ -47,8 +47,12 @@ jobs:
   test-wasm:
     name: Test WASM
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown,wasm32-wasip1,wasm32-wasip1-threads
@@ -57,10 +61,14 @@ jobs:
       - run: cargo test --target wasm32-wasip1
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run
-      # Real worker threads.
+      # Real worker threads. wasmtime dropped wasi-threads, so Node runs it.
+      # The memory is sized up front: in V8, growing a shared memory on one
+      # thread can trap another thread that has not seen the new size yet.
       - run: cargo test --target wasm32-wasip1-threads
         env:
-          CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER: wasmtime run -W threads=y -S threads=y
+          CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER: node --no-warnings .github/wasi-threads.mjs
+          CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS: -C link-arg=--initial-memory=536870912
+          NOVTB_EXPECT_THREADS: 1
       # The web target, loaded with no imports at all.
       - run: cargo build --example wasm_smoke --target wasm32-unknown-unknown
       - run: node examples/wasm_smoke.mjs target/wasm32-unknown-unknown/debug/examples/wasm_smoke.wasm

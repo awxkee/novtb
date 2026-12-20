@@ -115,7 +115,10 @@ fn range_covers_everything_and_contexts_are_per_thread() {
 
 #[test]
 fn nested_calls_finish() {
-    let pool = ThreadPool::new(8);
+    // Three levels deep, every inner `parallel_for` gets its own workers, so
+    // the thread count grows with the cube of the pool size. Kept small:
+    // on wasm each thread's stack comes out of a 1 GiB memory.
+    let pool = ThreadPool::new(3);
     let total = AtomicUsize::new(0);
     parallel_range(&pool, 32, |_| {
         let mut inner = [0u8; 100];
@@ -127,7 +130,7 @@ fn nested_calls_finish() {
         });
         assert!(inner.iter().all(|&v| v == 1));
     });
-    assert_eq!(total.load(Ordering::Relaxed), 32 * 100 * 8);
+    assert_eq!(total.load(Ordering::Relaxed), 32 * 100 * 3);
 }
 
 #[test]
@@ -191,10 +194,16 @@ fn empty_slice_with_zero_chunk_size_is_a_no_op() {
 }
 
 /// Without threads every lane runs on the caller, one after the other.
-#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+#[cfg(target_family = "wasm")]
 #[test]
 fn without_threads_work_runs_in_order_on_the_caller() {
     use std::sync::Mutex;
+    // No stable `cfg` tells whether a wasm target has threads.
+    match std::thread::Builder::new().spawn(|| {}) {
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+        Ok(_) => return,
+        Err(error) => panic!("cannot tell whether threads work: {error}"),
+    }
     let pool = ThreadPool::new(4);
     let order = Mutex::new(Vec::new());
     // Twice: the first call is the one that finds out there are no threads.

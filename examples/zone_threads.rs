@@ -4,7 +4,7 @@
 //! ```sh
 //! cargo run --example zone_threads
 //! cargo build --example zone_threads --target wasm32-wasip1-threads
-//! wasmtime run -W threads=y -S threads=y target/wasm32-wasip1-threads/debug/examples/zone_threads.wasm
+//! node --no-warnings .github/wasi-threads.mjs target/wasm32-wasip1-threads/debug/examples/zone_threads.wasm
 //! ```
 
 use novtb::{ParallelZonedIterator, TbSliceMut, ThreadPool};

@@ -1,11 +1,27 @@
-//! Tests that need more than one thread: native targets and wasm with
-//! thread support.
-#![cfg(any(not(target_family = "wasm"), target_feature = "atomics"))]
+//! Tests that need more than one thread. They do nothing on targets that
+//! cannot start one (wasm without thread support).
 
 use novtb::{ParallelZonedIterator, TbSliceMut, ThreadPool};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// Whether this target can start threads. On wasm no stable `cfg` tells:
+/// `target_feature = "atomics"` is only visible on nightly. CI sets
+/// `NOVTB_EXPECT_THREADS` where a "no" would mean the tests check nothing.
+fn threads_available() -> bool {
+    let available = match std::thread::Builder::new().spawn(|| {}) {
+        Ok(thread) => thread.join().is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => false,
+        // Out of memory or threads, say. That is not "no threads here".
+        Err(error) => panic!("cannot tell whether threads work: {error}"),
+    };
+    assert!(
+        available || std::env::var_os("NOVTB_EXPECT_THREADS").is_none(),
+        "this target was expected to have threads"
+    );
+    available
+}
 
 /// Fails instead of hanging the whole test run.
 fn within(seconds: u64, f: impl FnOnce() + Send + 'static) {
@@ -20,6 +36,9 @@ fn within(seconds: u64, f: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn uneven_work_is_taken_over_by_other_threads() {
+    if !threads_available() {
+        return;
+    }
     // The first chunks are slow. With fixed zones one thread would own all of
     // them; here the other lanes must end up running some.
     let pool = ThreadPool::new(4);
@@ -37,6 +56,9 @@ fn uneven_work_is_taken_over_by_other_threads() {
 
 #[test]
 fn concurrent_callers_share_workers() {
+    if !threads_available() {
+        return;
+    }
     std::thread::scope(|s| {
         for t in 0..8u64 {
             s.spawn(move || {
@@ -58,6 +80,9 @@ fn concurrent_callers_share_workers() {
 
 #[test]
 fn small_pools_on_different_threads_each_get_their_worker() {
+    if !threads_available() {
+        return;
+    }
     // Four two-thread calls at once; every lane waits for all eight.
     within(20, || {
         let gate = std::sync::Barrier::new(8);
@@ -75,6 +100,9 @@ fn small_pools_on_different_threads_each_get_their_worker() {
 
 #[test]
 fn nested_parallel_for_lanes_can_wait_for_each_other() {
+    if !threads_available() {
+        return;
+    }
     within(20, || {
         let outer_gate = std::sync::Barrier::new(2);
         let inner_gate = std::sync::Barrier::new(8);

@@ -9,7 +9,6 @@ license = "BSD-3-Clause OR Apache-2.0"
 authors = ["Radzivon Bartoshyk"]
 documentation = "https://github.com/awxkee/novtb"
 categories = ["concurrency"]
-homepage = "https://github.com/awxkee/novtb"
 repository = "https://github.com/awxkee/novtb.git"
 exclude = ["*.jpg", "./assets/*", "*.png", ".gitignore", ".github/*"]
 rust-version = "1.85.0"
