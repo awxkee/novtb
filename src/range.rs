@@ -26,62 +26,22 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::{ThreadPool, backend, odd_rounding_div_ceil};
-use std::sync::Arc;
+use crate::{ThreadPool, steal};
 
+/// Calls `f` once with every index in `0..cap`.
 pub fn parallel_range<'scope, F>(thread_pool: &ThreadPool, cap: usize, f: F)
 where
     F: 'scope + Fn(usize) + Send + Sync,
 {
-    if cap == 0 {
-        return;
-    }
-    if thread_pool.amount <= 1 {
-        (0..cap).for_each(f);
-        return;
-    }
-
-    let group_size = odd_rounding_div_ceil(cap, thread_pool.amount, 1);
-    if group_size >= cap {
-        (0..cap).for_each(f);
-        return;
-    }
-
-    backend::scope(|s| {
-        let job = Arc::new(f);
-
-        let mut base_offset = 0usize;
-        let mut remaining = cap;
-        let mut first_group: Option<(usize, usize)> = None; // (start, end)
-
-        let mut groups: Vec<(usize, usize)> = Vec::new();
-        while remaining > 0 {
-            let this_group = group_size.min(remaining);
-            let end = base_offset + this_group;
-            if first_group.is_none() {
-                first_group = Some((base_offset, end));
-            } else {
-                groups.push((base_offset, end));
-            }
-            base_offset += this_group;
-            remaining = remaining.saturating_sub(this_group);
-        }
-
-        for (start, end) in groups {
-            let job = Arc::clone(&job);
-
-            s.spawn(move || {
-                (start..end).for_each(|i| job(i));
-            });
-        }
-
-        // first group runs on calling thread
-        if let Some((start, end)) = first_group {
-            (start..end).for_each(|i| job(i));
+    steal::steal(thread_pool.amount, cap, &|cursor| {
+        while let Some(block) = cursor.next() {
+            block.for_each(&f);
         }
     });
 }
 
+/// Calls `f` once with every index in `0..cap`. Each thread builds one
+/// context with `make_context` and reuses it for all of its indices.
 pub fn parallel_range_with_context<'scope, F, C, CF>(
     thread_pool: &ThreadPool,
     cap: usize,
@@ -92,57 +52,18 @@ pub fn parallel_range_with_context<'scope, F, C, CF>(
     C: Send,
     CF: Fn() -> C + Send + Sync,
 {
-    if cap == 0 {
-        return;
-    }
-    if thread_pool.amount <= 1 {
-        let mut ctx = make_context();
-        (0..cap).for_each(|i| f(i, &mut ctx));
-        return;
-    }
-
-    let group_size = odd_rounding_div_ceil(cap, thread_pool.amount, 1);
-    if group_size >= cap {
-        let mut ctx = make_context();
-        (0..cap).for_each(|i| f(i, &mut ctx));
-        return;
-    }
-
-    backend::scope(|s| {
-        let job = Arc::new(f);
-        let make_context = Arc::new(make_context);
-
-        let mut base_offset = 0usize;
-        let mut remaining = cap;
-        let mut first_group: Option<(usize, usize)> = None;
-        let mut groups: Vec<(usize, usize)> = Vec::new();
-
-        while remaining > 0 {
-            let this_group = group_size.min(remaining);
-            let end = base_offset + this_group;
-            if first_group.is_none() {
-                first_group = Some((base_offset, end));
-            } else {
-                groups.push((base_offset, end));
+    steal::steal(thread_pool.amount, cap, &|cursor| {
+        // A thread that starts after the work ran out builds no context.
+        let Some(mut block) = cursor.next() else {
+            return;
+        };
+        let mut context = make_context();
+        loop {
+            block.for_each(|index| f(index, &mut context));
+            match cursor.next() {
+                Some(next) => block = next,
+                None => break,
             }
-            base_offset += this_group;
-            remaining = remaining.saturating_sub(this_group);
-        }
-
-        for (start, end) in groups {
-            let job = Arc::clone(&job);
-            let make_context = Arc::clone(&make_context);
-
-            s.spawn(move || {
-                // Each thread allocates its context once and reuses it
-                let mut ctx = make_context();
-                (start..end).for_each(|i| job(i, &mut ctx));
-            });
-        }
-
-        if let Some((start, end)) = first_group {
-            let mut ctx = make_context();
-            (start..end).for_each(|i| job(i, &mut ctx));
         }
     });
 }

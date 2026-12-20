@@ -26,8 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::{ChunksExactMut, ParallelZonedIterator, ThreadPool, backend, odd_rounding_div_ceil};
-use std::sync::Arc;
+use crate::{ChunksExactMut, ParallelZonedIterator, ThreadPool, steal};
 
 pub struct ZipChunksExactMut<'data, T: Send, I: Iterator> {
     inner: ChunksExactMut<'data, T>,
@@ -45,7 +44,7 @@ impl<'data, T: Send> ChunksExactMut<'data, T> {
     }
 
     pub fn zip_exact<I: ExactSizeIterator>(self, other: I) -> ZipChunksExactMutExact<'data, T, I> {
-        let n_chunks = self.slice.len() / self.chunk_size;
+        let n_chunks = self.len();
         assert_eq!(
             n_chunks,
             other.len(),
@@ -53,6 +52,20 @@ impl<'data, T: Send> ChunksExactMut<'data, T> {
             other.len()
         );
         ZipChunksExactMutExact { inner: self, other }
+    }
+}
+
+impl<'data, T: Send, I: Iterator> ZipChunksExactMut<'data, T, I>
+where
+    I::Item: Send,
+{
+    fn drive<C, CF, F>(self, pool: &ThreadPool, make_context: CF, f: F)
+    where
+        CF: Fn() -> C + Sync,
+        F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
+    {
+        let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
+        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
     }
 }
 
@@ -64,367 +77,18 @@ where
 {
     type Item = (&'data mut [T], I::Item);
 
-    fn for_each<'scope, F>(mut self, pool: &ThreadPool, f: F)
-    where
-        F: 'scope + Fn(Self::Item) + Send + Sync,
-    {
-        if self.inner.slice.is_empty() {
-            return;
-        }
-
-        let chunk_size = self.inner.chunk_size;
-        let slice = std::mem::take(&mut self.inner.slice);
-
-        let total_chunks = (slice.len() / chunk_size).min(self.other.size_hint().0);
-        if total_chunks == 0 {
-            return;
-        }
-
-        let slice = &mut slice[..total_chunks * chunk_size];
-
-        if pool.amount <= 1 {
-            for (chunk, item) in slice.chunks_exact_mut(chunk_size).zip(&mut self.other) {
-                f((chunk, item));
-            }
-            return;
-        }
-
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            for (chunk, item) in slice.chunks_exact_mut(chunk_size).zip(&mut self.other) {
-                f((chunk, item));
-            }
-            return;
-        }
-
-        let others: Vec<I::Item> = self.other.take(total_chunks).collect();
-
-        let first_group_len = group_size.min(slice.len());
-        let first_n = first_group_len / chunk_size;
-        // Pre-split before backend::scope: first_items owns [0..first_n],
-        // rest_items owns [first_n..]. Both are independent owned Vecs so
-        // the calling thread and worker threads consume disjoint item ranges
-        // regardless of scheduling order.
-        let mut others = others;
-        let rest_items = others.split_off(first_n);
-        let first_items = others;
-
-        let (first_group, remaining) = slice.split_at_mut(first_group_len);
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            let mut rest_iter = rest_items.into_iter();
-            for slice_group in remaining.chunks_mut(group_size) {
-                let n = slice_group.len() / chunk_size;
-                let group_items: Vec<I::Item> = rest_iter.by_ref().take(n).collect();
-
-                let job = Arc::clone(&job);
-
-                s.spawn(move || {
-                    for (chunk, item) in slice_group.chunks_exact_mut(chunk_size).zip(group_items) {
-                        job((chunk, item));
-                    }
-                });
-            }
-
-            for (chunk, item) in first_group.chunks_exact_mut(chunk_size).zip(first_items) {
-                job((chunk, item));
-            }
-        });
-    }
-
-    fn for_each_enumerated<'scope, F>(mut self, pool: &ThreadPool, f: F)
-    where
-        F: 'scope + Fn(usize, Self::Item) + Send + Sync,
-    {
-        if self.inner.slice.is_empty() {
-            return;
-        }
-
-        let chunk_size = self.inner.chunk_size;
-        let slice = std::mem::take(&mut self.inner.slice);
-
-        let total_chunks = (slice.len() / chunk_size).min(self.other.size_hint().0);
-        if total_chunks == 0 {
-            return;
-        }
-
-        let slice = &mut slice[..total_chunks * chunk_size];
-
-        if pool.amount <= 1 {
-            for (i, (chunk, item)) in slice
-                .chunks_exact_mut(chunk_size)
-                .zip(&mut self.other)
-                .enumerate()
-            {
-                f(i, (chunk, item));
-            }
-            return;
-        }
-
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            for (i, (chunk, item)) in slice
-                .chunks_exact_mut(chunk_size)
-                .zip(&mut self.other)
-                .enumerate()
-            {
-                f(i, (chunk, item));
-            }
-            return;
-        }
-
-        let others: Vec<I::Item> = self.other.take(total_chunks).collect();
-
-        let first_group_len = group_size.min(slice.len());
-        let first_n = first_group_len / chunk_size;
-        let mut others = others;
-        let rest_items = others.split_off(first_n);
-        let first_items = others;
-
-        let (first_group, remaining) = slice.split_at_mut(first_group_len);
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            // Workers take indices [first_n..total], base_offset starts at first_n.
-            let mut rest_iter = rest_items.into_iter();
-            let mut base_offset = first_n;
-
-            for slice_group in remaining.chunks_mut(group_size) {
-                let n = slice_group.len() / chunk_size;
-                let group_items: Vec<I::Item> = rest_iter.by_ref().take(n).collect();
-
-                let job = Arc::clone(&job);
-                let copied_base = base_offset;
-
-                s.spawn(move || {
-                    for (i, (chunk, item)) in slice_group
-                        .chunks_exact_mut(chunk_size)
-                        .zip(group_items)
-                        .enumerate()
-                    {
-                        job(copied_base + i, (chunk, item));
-                    }
-                });
-
-                base_offset += n;
-            }
-
-            for (i, (chunk, item)) in first_group
-                .chunks_exact_mut(chunk_size)
-                .zip(first_items)
-                .enumerate()
-            {
-                job(i, (chunk, item));
-            }
-        });
-    }
-
-    fn for_each_with_context<'scope, F, C, CF>(mut self, pool: &ThreadPool, make_context: CF, f: F)
-    where
-        F: 'scope + Fn(&mut C, Self::Item) + Send + Sync,
-        C: Send,
-        CF: Fn() -> C + Send + Sync,
-    {
-        if self.inner.slice.is_empty() {
-            return;
-        }
-
-        let chunk_size = self.inner.chunk_size;
-        let slice = std::mem::take(&mut self.inner.slice);
-        let total_chunks = (slice.len() / chunk_size).min(self.other.size_hint().0);
-        if total_chunks == 0 {
-            return;
-        }
-        let slice = &mut slice[..total_chunks * chunk_size];
-
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for (chunk, item) in slice.chunks_exact_mut(chunk_size).zip(&mut self.other) {
-                f(&mut ctx, (chunk, item));
-            }
-            return;
-        }
-
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for (chunk, item) in slice.chunks_exact_mut(chunk_size).zip(&mut self.other) {
-                f(&mut ctx, (chunk, item));
-            }
-            return;
-        }
-
-        let others: Vec<I::Item> = self.other.take(total_chunks).collect();
-        let first_group_len = group_size.min(slice.len());
-        let first_n = first_group_len / chunk_size;
-        let mut others = others;
-        let rest_items = others.split_off(first_n);
-        let first_items = others;
-        let (first_group, remaining) = slice.split_at_mut(first_group_len);
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut rest_iter = rest_items.into_iter();
-            for slice_group in remaining.chunks_mut(group_size) {
-                let n = slice_group.len() / chunk_size;
-                let group_items: Vec<I::Item> = rest_iter.by_ref().take(n).collect();
-
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for (chunk, item) in slice_group.chunks_exact_mut(chunk_size).zip(group_items) {
-                        job(&mut ctx, (chunk, item));
-                    }
-                });
-            }
-
-            let mut ctx = make_context();
-            for (chunk, item) in first_group.chunks_exact_mut(chunk_size).zip(first_items) {
-                job(&mut ctx, (chunk, item));
-            }
-        });
-    }
-
-    fn for_each_enumerated_with_context<'scope, F, C, CF>(
-        mut self,
-        pool: &ThreadPool,
-        make_context: CF,
-        f: F,
-    ) where
-        F: 'scope + Fn(usize, &mut C, Self::Item) + Send + Sync,
-        C: Send,
-        CF: Fn() -> C + Send + Sync,
-    {
-        if self.inner.slice.is_empty() {
-            return;
-        }
-
-        let chunk_size = self.inner.chunk_size;
-        let slice = std::mem::take(&mut self.inner.slice);
-        let total_chunks = (slice.len() / chunk_size).min(self.other.size_hint().0);
-        if total_chunks == 0 {
-            return;
-        }
-        let slice = &mut slice[..total_chunks * chunk_size];
-
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for (i, (chunk, item)) in slice
-                .chunks_exact_mut(chunk_size)
-                .zip(&mut self.other)
-                .enumerate()
-            {
-                f(i, &mut ctx, (chunk, item));
-            }
-            return;
-        }
-
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for (i, (chunk, item)) in slice
-                .chunks_exact_mut(chunk_size)
-                .zip(&mut self.other)
-                .enumerate()
-            {
-                f(i, &mut ctx, (chunk, item));
-            }
-            return;
-        }
-
-        let others: Vec<I::Item> = self.other.take(total_chunks).collect();
-        let first_group_len = group_size.min(slice.len());
-        let first_n = first_group_len / chunk_size;
-        let mut others = others;
-        let rest_items = others.split_off(first_n);
-        let first_items = others;
-        let (first_group, remaining) = slice.split_at_mut(first_group_len);
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut rest_iter = rest_items.into_iter();
-            let mut base_offset = first_n;
-
-            for slice_group in remaining.chunks_mut(group_size) {
-                let n = slice_group.len() / chunk_size;
-                let group_items: Vec<I::Item> = rest_iter.by_ref().take(n).collect();
-
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-                let copied_base = base_offset;
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for (i, (chunk, item)) in slice_group
-                        .chunks_exact_mut(chunk_size)
-                        .zip(group_items)
-                        .enumerate()
-                    {
-                        job(copied_base + i, &mut ctx, (chunk, item));
-                    }
-                });
-
-                base_offset += n;
-            }
-
-            let mut ctx = make_context();
-            for (i, (chunk, item)) in first_group
-                .chunks_exact_mut(chunk_size)
-                .zip(first_items)
-                .enumerate()
-            {
-                job(i, &mut ctx, (chunk, item));
-            }
-        });
-    }
-}
-
-/// Delegates to ZipChunksExactMut — the length check already happened at construction.
-impl<'data, T, I> ParallelZonedIterator for ZipChunksExactMutExact<'data, T, I>
-where
-    T: Send,
-    I: ExactSizeIterator + Send,
-    I::Item: Send,
-{
-    type Item = (&'data mut [T], I::Item);
-
     fn for_each<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(Self::Item) + Send + Sync,
     {
-        ZipChunksExactMut {
-            inner: self.inner,
-            other: self.other,
-        }
-        .for_each(pool, f)
+        self.drive(pool, || (), |_, _, item| f(item));
     }
 
     fn for_each_enumerated<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(usize, Self::Item) + Send + Sync,
     {
-        ZipChunksExactMut {
-            inner: self.inner,
-            other: self.other,
-        }
-        .for_each_enumerated(pool, f)
+        self.drive(pool, || (), |index, _, item| f(index, item));
     }
 
     fn for_each_with_context<'scope, F, C, CF>(self, pool: &ThreadPool, make_context: CF, f: F)
@@ -433,11 +97,7 @@ where
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
-        ZipChunksExactMut {
-            inner: self.inner,
-            other: self.other,
-        }
-        .for_each_with_context(pool, make_context, f)
+        self.drive(pool, make_context, |_, context, item| f(context, item));
     }
 
     fn for_each_enumerated_with_context<'scope, F, C, CF>(
@@ -450,11 +110,67 @@ where
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
-        ZipChunksExactMut {
-            inner: self.inner,
-            other: self.other,
-        }
-        .for_each_enumerated_with_context(pool, make_context, f)
+        self.drive(pool, make_context, f);
+    }
+}
+
+/// The length check already happened at construction.
+impl<'data, T: Send, I: ExactSizeIterator> ZipChunksExactMutExact<'data, T, I>
+where
+    I::Item: Send,
+{
+    fn drive<C, CF, F>(self, pool: &ThreadPool, make_context: CF, f: F)
+    where
+        CF: Fn() -> C + Sync,
+        F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
+    {
+        let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
+        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
+    }
+}
+
+impl<'data, T, I> ParallelZonedIterator for ZipChunksExactMutExact<'data, T, I>
+where
+    T: Send,
+    I: ExactSizeIterator + Send,
+    I::Item: Send,
+{
+    type Item = (&'data mut [T], I::Item);
+
+    fn for_each<'scope, F>(self, pool: &ThreadPool, f: F)
+    where
+        F: 'scope + Fn(Self::Item) + Send + Sync,
+    {
+        self.drive(pool, || (), |_, _, item| f(item));
+    }
+
+    fn for_each_enumerated<'scope, F>(self, pool: &ThreadPool, f: F)
+    where
+        F: 'scope + Fn(usize, Self::Item) + Send + Sync,
+    {
+        self.drive(pool, || (), |index, _, item| f(index, item));
+    }
+
+    fn for_each_with_context<'scope, F, C, CF>(self, pool: &ThreadPool, make_context: CF, f: F)
+    where
+        F: 'scope + Fn(&mut C, Self::Item) + Send + Sync,
+        C: Send,
+        CF: Fn() -> C + Send + Sync,
+    {
+        self.drive(pool, make_context, |_, context, item| f(context, item));
+    }
+
+    fn for_each_enumerated_with_context<'scope, F, C, CF>(
+        self,
+        pool: &ThreadPool,
+        make_context: CF,
+        f: F,
+    ) where
+        F: 'scope + Fn(usize, &mut C, Self::Item) + Send + Sync,
+        C: Send,
+        CF: Fn() -> C + Send + Sync,
+    {
+        self.drive(pool, make_context, f);
     }
 }
 
@@ -462,8 +178,6 @@ where
 mod tests {
     use crate::{ChunksExactMut, ParallelZonedIterator, ThreadPool};
     use std::sync::{Arc, Mutex};
-
-    // ── helpers ──────────────────────────────────────────────────────────────
 
     fn pool(n: usize) -> ThreadPool {
         ThreadPool { amount: n }
@@ -477,7 +191,7 @@ mod tests {
         items: Vec<u32>,
         pool: &ThreadPool,
     ) -> Vec<(usize, Vec<u32>, u32)> {
-        let results: Arc<Mutex<Vec<(usize, Vec<u32>, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::new()));
         let r2 = Arc::clone(&results);
 
         ChunksExactMut::new(chunk_size, data)
@@ -499,7 +213,7 @@ mod tests {
         items: Vec<u32>,
         pool: &ThreadPool,
     ) -> Vec<(Vec<u32>, u32)> {
-        let results: Arc<Mutex<Vec<(Vec<u32>, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::new()));
         let r2 = Arc::clone(&results);
 
         ChunksExactMut::new(chunk_size, data)
@@ -680,7 +394,7 @@ mod tests {
         got_zip.sort_by_key(|(i, _, _)| *i);
 
         // zip_exact
-        let results: Arc<Mutex<Vec<(usize, Vec<u32>, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let results = Arc::new(Mutex::new(Vec::new()));
         let r2 = Arc::clone(&results);
         ChunksExactMut::new(2, &mut data2)
             .zip_exact(items.into_iter())
@@ -694,6 +408,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(panic = "unwind")]
     #[should_panic(expected = "zip_exact")]
     fn zip_exact_panics_on_length_mismatch() {
         let mut data = vec![0u32; 8];

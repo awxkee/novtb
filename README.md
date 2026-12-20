@@ -4,8 +4,8 @@ novtb provides a lightweight, brute-force data-parallel execution model with sup
 
 # Features
 
-- Zone-based parallel iteration over chunked data
-- Explicit thread pool with core affinity
+- Parallel iteration over chunked data; threads take blocks of work from a shared cursor, so a thread that finishes early picks up what is left
+- Explicit thread count with core affinity; worker threads are shared by the process and reused between calls
 - Simple API without complex task graphs or scheduling overhead
 
 # Some examples
@@ -14,7 +14,7 @@ novtb provides a lightweight, brute-force data-parallel execution model with sup
 let pool = novtb::ThreadPool::new(thread_count as usize);
 pool.parallel_for(|thread_index| {
     // Perform thread-specific heavy work here
-);
+});
 ```
 
 ```rust
@@ -27,27 +27,12 @@ dst.tb_par_chunks_mut(dst_stride as usize * tile_size)
 
 # Backends
 
-novtb splits the work into one zone per requested thread. The backend decides
-where each zone runs:
+Chunk and range calls share a cursor across up to the requested number of
+lanes, including one on the calling thread. Each lane claims blocks as it
+becomes available. The backend schedules the remaining lanes.
 
-| Target | Backend | Zones run on |
-|---|---|---|
-| native, default | scoped threads | one `std::thread` per zone, pinned to a core |
-| native, `rayon` feature | rayon | one task per zone on rayon's global pool |
-| wasm (`target_family = "wasm"`) | rayon, always | one task per zone on rayon's global pool |
+The `*_with_context` methods create a context for each lane that claims work.
 
-Both backends split the work the same way and make one context per zone in
-the `*_with_context` methods. The API is the same for both.
-
-wasm has no `std::thread` spawn, so novtb always uses rayon there. In a
-browser, initialize a Web Worker pool with
-[`wasm-bindgen-rayon`](https://github.com/RReverser/wasm-bindgen-rayon) to get
-real threads. Without a pool, rayon runs every zone on the calling thread.
-
-```toml
-# Opt in to the rayon backend on native targets.
-novtb = { version = "0.1", features = ["rayon"] }
-```
 
 This project is licensed under either of
 

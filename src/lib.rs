@@ -30,14 +30,19 @@
 
 mod backend;
 mod range;
+mod steal;
 mod zip;
 mod zip_exact;
 
 pub use range::{parallel_range, parallel_range_with_context};
-use std::sync::Arc;
+use steal::RawChunks;
 pub use zip::{ZipChunks, ZipChunksExact};
 pub use zip_exact::{ZipChunksExactMut, ZipChunksExactMutExact};
 
+/// How many threads a parallel call may use, the calling thread included.
+///
+/// Creating one is free. The default native backend shares worker threads
+/// across the process, starts them on demand and reuses them between calls.
 pub struct ThreadPool {
     amount: usize,
 }
@@ -53,27 +58,17 @@ impl ThreadPool {
         self.amount
     }
 
+    /// Calls `job` once with every index in `0..thread_count()`, with index 0
+    /// on the calling thread.
+    ///
+    /// The default native backend makes enough workers available for the
+    /// remaining indices to run concurrently. The Rayon backend schedules
+    /// the remaining indices as tasks on its pool.
     pub fn parallel_for<'scope, F>(&self, job: F)
     where
         F: 'scope + Fn(usize) + Send + Sync,
     {
-        if self.amount <= 1 {
-            job(0);
-            return;
-        }
-        backend::scope(|s| {
-            let job = Arc::new(job);
-
-            for i in 1..self.amount {
-                let job = Arc::clone(&job);
-
-                s.spawn(move || {
-                    job(i);
-                });
-            }
-
-            job(0);
-        });
+        backend::run_lanes(self.amount, backend::LaneMode::Dedicated, &job);
     }
 }
 
@@ -98,7 +93,7 @@ impl<'data, T: Send> ChunksExactMut<'data, T> {
     }
 
     pub fn take(mut self, n: usize) -> Self {
-        let max_len = (self.chunk_size * n).min(self.slice.len());
+        let max_len = self.chunk_size.saturating_mul(n).min(self.slice.len());
         // re-split so rem is correctly updated to whatever is left after truncation
         let (slice, rem) = self.slice.split_at_mut(max_len);
         // if there was already a remainder from construction, it stays in self.rem
@@ -109,7 +104,7 @@ impl<'data, T: Send> ChunksExactMut<'data, T> {
     }
 
     pub fn skip(mut self, n: usize) -> Self {
-        let skip_len = (self.chunk_size * n).min(self.slice.len());
+        let skip_len = self.chunk_size.saturating_mul(n).min(self.slice.len());
         self.slice = &mut self.slice[skip_len..];
         self
     }
@@ -166,13 +161,13 @@ impl<'data, T: Send> ChunksMut<'data, T> {
     }
 
     pub fn take(mut self, n: usize) -> Self {
-        let max_len = (self.chunk_size * n).min(self.slice.len());
+        let max_len = self.chunk_size.saturating_mul(n).min(self.slice.len());
         self.slice = &mut self.slice[..max_len];
         self
     }
 
     pub fn skip(mut self, n: usize) -> Self {
-        let skip_len = (self.chunk_size * n).min(self.slice.len());
+        let skip_len = self.chunk_size.saturating_mul(n).min(self.slice.len());
         self.slice = &mut self.slice[skip_len..];
         self
     }
@@ -243,206 +238,46 @@ pub trait ParallelZonedIterator: Sized + Send {
         CF: Fn() -> C + Send + Sync;
 }
 
-fn odd_rounding_div_ceil(rows_to_execute: usize, threads: usize, chunk_size: usize) -> usize {
-    assert!(
-        rows_to_execute > 0 && threads > 0 && chunk_size > 0,
-        "All values must be not null"
-    );
-
-    let rows_per_thread = rows_to_execute.div_ceil(threads);
-
-    let mut group_size = rows_per_thread.div_ceil(chunk_size) * chunk_size;
-
-    let mut n_threads = threads;
-    while group_size == 0 && n_threads > 2 {
-        n_threads -= 1;
-        let rows_per_thread = rows_to_execute.div_ceil(threads);
-        group_size = rows_per_thread.div_ceil(chunk_size) * chunk_size;
+impl<'data, T: Send> ChunksExactMut<'data, T> {
+    fn drive<C, CF, F>(self, pool: &ThreadPool, make_context: CF, f: F)
+    where
+        CF: Fn() -> C + Sync,
+        F: Fn(usize, &mut C, &'data mut [T]) + Sync,
+    {
+        // `slice` is always a whole number of chunks.
+        let chunks = RawChunks::new(self.slice, self.chunk_size);
+        steal::drive(pool.amount, chunks, make_context, f);
     }
-
-    if group_size == 0 {
-        return rows_to_execute;
-    }
-    group_size
 }
 
 impl<'data, T: Send> ParallelZonedIterator for ChunksExactMut<'data, T> {
     type Item = &'data mut [T];
 
-    fn for_each<'scope, F>(mut self, pool: &ThreadPool, f: F)
+    fn for_each<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(Self::Item) + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if pool.amount <= 1 {
-            for chunk in self.slice.chunks_exact_mut(self.chunk_size) {
-                f(chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice); // take ownership
-        let total_chunks = (slice.len() / chunk_size).max(1);
-
-        let rows_to_execute = total_chunks * chunk_size;
-
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-        if group_size == rows_to_execute {
-            for chunk in slice.chunks_exact_mut(chunk_size) {
-                f(chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-
-                s.spawn(move || {
-                    for chunk in chunk.chunks_exact_mut(self.chunk_size) {
-                        job(chunk);
-                    }
-                });
-            }
-
-            if let Some(first_group) = first_group {
-                for chunk in first_group.chunks_exact_mut(self.chunk_size) {
-                    job(chunk);
-                }
-            }
-        });
+        self.drive(pool, || (), |_, _, item| f(item));
     }
 
-    fn for_each_enumerated<'scope, F>(mut self, thread_pool: &ThreadPool, f: F)
+    fn for_each_enumerated<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(usize, Self::Item) + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if thread_pool.amount <= 1 {
-            for (i, chunk) in self.slice.chunks_exact_mut(self.chunk_size).enumerate() {
-                f(i, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice); // take ownership
-        let total_chunks = (slice.len() / chunk_size).max(1);
-
-        let rows_to_execute = total_chunks * chunk_size;
-
-        let group_size = odd_rounding_div_ceil(rows_to_execute, thread_pool.amount, chunk_size);
-        if group_size == rows_to_execute {
-            for (i, chunk) in slice.chunks_exact_mut(chunk_size).enumerate() {
-                f(i, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            let mut base_offset = if let Some(first_group) = &first_group {
-                first_group.len() / chunk_size
-            } else {
-                0
-            };
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-
-                let local_chunk_size = chunk.len() / chunk_size;
-
-                let copied_base_offset = base_offset;
-
-                s.spawn(move || {
-                    for (i, chunk) in chunk.chunks_exact_mut(chunk_size).enumerate() {
-                        job(copied_base_offset + i, chunk);
-                    }
-                });
-
-                base_offset += local_chunk_size;
-            }
-
-            if let Some(first_group) = first_group {
-                for (i, chunk) in first_group.chunks_exact_mut(chunk_size).enumerate() {
-                    job(i, chunk);
-                }
-            }
-        });
+        self.drive(pool, || (), |index, _, item| f(index, item));
     }
 
-    fn for_each_with_context<'scope, F, C, CF>(mut self, pool: &ThreadPool, make_context: CF, f: F)
+    fn for_each_with_context<'scope, F, C, CF>(self, pool: &ThreadPool, make_context: CF, f: F)
     where
         F: 'scope + Fn(&mut C, Self::Item) + Send + Sync,
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for chunk in self.slice.chunks_exact_mut(self.chunk_size) {
-                f(&mut ctx, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice);
-        let total_chunks = (slice.len() / chunk_size).max(1);
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for chunk in slice.chunks_exact_mut(chunk_size) {
-                f(&mut ctx, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for chunk in chunk.chunks_exact_mut(chunk_size) {
-                        job(&mut ctx, chunk);
-                    }
-                });
-            }
-
-            if let Some(first_group) = first_group {
-                let mut ctx = make_context();
-                for chunk in first_group.chunks_exact_mut(chunk_size) {
-                    job(&mut ctx, chunk);
-                }
-            }
-        });
+        self.drive(pool, make_context, |_, context, item| f(context, item));
     }
 
     fn for_each_enumerated_with_context<'scope, F, C, CF>(
-        mut self,
+        self,
         pool: &ThreadPool,
         make_context: CF,
         f: F,
@@ -451,245 +286,52 @@ impl<'data, T: Send> ParallelZonedIterator for ChunksExactMut<'data, T> {
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
+        self.drive(pool, make_context, f);
+    }
+}
+
+impl<'data, T: Send> ChunksMut<'data, T> {
+    fn drive<C, CF, F>(self, pool: &ThreadPool, make_context: CF, f: F)
+    where
+        CF: Fn() -> C + Sync,
+        F: Fn(usize, &mut C, &'data mut [T]) + Sync,
+    {
         if self.slice.is_empty() {
             return;
         }
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for (i, chunk) in self.slice.chunks_exact_mut(self.chunk_size).enumerate() {
-                f(i, &mut ctx, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice);
-        let total_chunks = (slice.len() / chunk_size).max(1);
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for (i, chunk) in slice.chunks_exact_mut(chunk_size).enumerate() {
-                f(i, &mut ctx, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            let mut base_offset = if let Some(fg) = &first_group {
-                fg.len() / chunk_size
-            } else {
-                0
-            };
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-                let local_chunk_size = chunk.len() / chunk_size;
-                let copied_base = base_offset;
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for (i, chunk) in chunk.chunks_exact_mut(chunk_size).enumerate() {
-                        job(copied_base + i, &mut ctx, chunk);
-                    }
-                });
-
-                base_offset += local_chunk_size;
-            }
-
-            if let Some(first_group) = first_group {
-                let mut ctx = make_context();
-                for (i, chunk) in first_group.chunks_exact_mut(chunk_size).enumerate() {
-                    job(i, &mut ctx, chunk);
-                }
-            }
-        });
+        let chunks = RawChunks::new(self.slice, self.chunk_size);
+        steal::drive(pool.amount, chunks, make_context, f);
     }
 }
 
 impl<'data, T: Send> ParallelZonedIterator for ChunksMut<'data, T> {
     type Item = &'data mut [T];
 
-    fn for_each<'scope, F>(mut self, pool: &ThreadPool, f: F)
+    fn for_each<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(Self::Item) + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if pool.amount <= 1 {
-            for chunk in self.slice.chunks_mut(self.chunk_size) {
-                f(chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice); // take ownership
-        let total_chunks = (slice.len() / chunk_size).max(1);
-
-        let rows_to_execute = total_chunks * chunk_size;
-
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-        if group_size == rows_to_execute {
-            for chunk in slice.chunks_mut(chunk_size) {
-                f(chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-
-                s.spawn(move || {
-                    for chunk in chunk.chunks_mut(self.chunk_size) {
-                        job(chunk);
-                    }
-                });
-            }
-
-            if let Some(first_group) = first_group {
-                for chunk in first_group.chunks_mut(self.chunk_size) {
-                    job(chunk);
-                }
-            }
-        });
+        self.drive(pool, || (), |_, _, item| f(item));
     }
 
-    fn for_each_enumerated<'scope, F>(mut self, thread_pool: &ThreadPool, f: F)
+    fn for_each_enumerated<'scope, F>(self, pool: &ThreadPool, f: F)
     where
         F: 'scope + Fn(usize, Self::Item) + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if thread_pool.amount <= 1 {
-            for (i, chunk) in self.slice.chunks_mut(self.chunk_size).enumerate() {
-                f(i, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice); // take ownership
-        let total_chunks = (slice.len() / chunk_size).max(1);
-
-        let rows_to_execute = total_chunks * chunk_size;
-
-        let group_size = odd_rounding_div_ceil(rows_to_execute, thread_pool.amount, chunk_size);
-        if group_size == rows_to_execute {
-            for (i, chunk) in slice.chunks_mut(chunk_size).enumerate() {
-                f(i, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            let mut base_offset = if let Some(first_group) = &first_group {
-                first_group.len() / chunk_size
-            } else {
-                0
-            };
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-                let local_chunk_size = chunk.len() / chunk_size;
-
-                let copied_base_offset = base_offset;
-
-                s.spawn(move || {
-                    for (i, chunk) in chunk.chunks_mut(chunk_size).enumerate() {
-                        job(copied_base_offset + i, chunk);
-                    }
-                });
-
-                base_offset += local_chunk_size;
-            }
-
-            if let Some(first_group) = first_group {
-                for (i, chunk) in first_group.chunks_mut(chunk_size).enumerate() {
-                    job(i, chunk);
-                }
-            }
-        });
+        self.drive(pool, || (), |index, _, item| f(index, item));
     }
 
-    fn for_each_with_context<'scope, F, C, CF>(mut self, pool: &ThreadPool, make_context: CF, f: F)
+    fn for_each_with_context<'scope, F, C, CF>(self, pool: &ThreadPool, make_context: CF, f: F)
     where
         F: 'scope + Fn(&mut C, Self::Item) + Send + Sync,
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for chunk in self.slice.chunks_mut(self.chunk_size) {
-                f(&mut ctx, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice);
-        let total_chunks = (slice.len() / chunk_size).max(1);
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for chunk in slice.chunks_mut(chunk_size) {
-                f(&mut ctx, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for chunk in chunk.chunks_mut(chunk_size) {
-                        job(&mut ctx, chunk);
-                    }
-                });
-            }
-
-            if let Some(first_group) = first_group {
-                let mut ctx = make_context();
-                for chunk in first_group.chunks_mut(chunk_size) {
-                    job(&mut ctx, chunk);
-                }
-            }
-        });
+        self.drive(pool, make_context, |_, context, item| f(context, item));
     }
 
     fn for_each_enumerated_with_context<'scope, F, C, CF>(
-        mut self,
+        self,
         pool: &ThreadPool,
         make_context: CF,
         f: F,
@@ -698,65 +340,6 @@ impl<'data, T: Send> ParallelZonedIterator for ChunksMut<'data, T> {
         C: Send,
         CF: Fn() -> C + Send + Sync,
     {
-        if self.slice.is_empty() {
-            return;
-        }
-        if pool.amount <= 1 {
-            let mut ctx = make_context();
-            for (i, chunk) in self.slice.chunks_mut(self.chunk_size).enumerate() {
-                f(i, &mut ctx, chunk);
-            }
-            return;
-        }
-        let chunk_size = self.chunk_size;
-        let slice = std::mem::take(&mut self.slice);
-        let total_chunks = (slice.len() / chunk_size).max(1);
-        let rows_to_execute = total_chunks * chunk_size;
-        let group_size = odd_rounding_div_ceil(rows_to_execute, pool.amount, chunk_size);
-
-        if group_size == rows_to_execute {
-            let mut ctx = make_context();
-            for (i, chunk) in slice.chunks_mut(chunk_size).enumerate() {
-                f(i, &mut ctx, chunk);
-            }
-            return;
-        }
-
-        backend::scope(|s| {
-            let job = Arc::new(f);
-            let make_context = Arc::new(make_context);
-
-            let mut chunks = slice.chunks_mut(group_size);
-            let first_group = chunks.next();
-
-            let mut base_offset = if let Some(fg) = &first_group {
-                fg.len() / chunk_size
-            } else {
-                0
-            };
-
-            for chunk in chunks {
-                let job = Arc::clone(&job);
-                let make_context = Arc::clone(&make_context);
-                let local_chunk_size = chunk.len() / chunk_size;
-                let copied_base = base_offset;
-
-                s.spawn(move || {
-                    let mut ctx = make_context();
-                    for (i, chunk) in chunk.chunks_mut(chunk_size).enumerate() {
-                        job(copied_base + i, &mut ctx, chunk);
-                    }
-                });
-
-                base_offset += local_chunk_size;
-            }
-
-            if let Some(first_group) = first_group {
-                let mut ctx = make_context();
-                for (i, chunk) in first_group.chunks_mut(chunk_size).enumerate() {
-                    job(i, &mut ctx, chunk);
-                }
-            }
-        });
+        self.drive(pool, make_context, f);
     }
 }
