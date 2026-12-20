@@ -29,28 +29,117 @@
 #![deny(clippy::float_arithmetic)]
 
 mod backend;
+mod pinning;
 mod range;
 mod steal;
 mod zip;
 mod zip_exact;
 
+pub use pinning::{Pinning, set_shared_pinning};
 pub use range::{parallel_range, parallel_range_with_context};
+use std::sync::Arc;
 use steal::RawChunks;
 pub use zip::{ZipChunks, ZipChunksExact};
 pub use zip_exact::{ZipChunksExactMut, ZipChunksExactMutExact};
 
-/// How many threads a parallel call may use, the calling thread included.
+/// The threads parallel calls run on: the calling thread plus workers.
 ///
-/// Creating one is free. The default native backend shares worker threads
-/// across the process, starts them on demand and reuses them between calls.
+/// A pool either owns its workers or uses the ones shared by the process:
+///
+/// - [`ThreadPool::new`] and [`ThreadPool::builder`] make a pool that owns
+///   up to `size - 1` worker threads. They start when a call first has work
+///   for them, wait between calls and are joined when the pool is dropped.
+///   Keep the pool for as long as there is work to give it; making one per
+///   call starts threads per call.
+/// - [`ThreadPool::shared`] makes a free handle onto worker threads shared
+///   by every such handle in the process. Those start on demand and exit
+///   after a few seconds without work, so nothing has to be kept around.
+///
+/// Every call can be made from several threads at once and from inside
+/// another call. Workers that are busy are not waited for: the calling
+/// thread does the work itself.
+///
+/// Where threads cannot be started (wasm without thread support) both kinds
+/// run everything on the calling thread.
 pub struct ThreadPool {
     amount: usize,
+    /// `None` for the workers shared by the process.
+    workers: Option<Arc<backend::Workers>>,
+}
+
+/// Configures a [`ThreadPool`] that owns its worker threads.
+#[derive(Clone, Debug)]
+pub struct ThreadPoolBuilder {
+    threads: Option<usize>,
+    pinning: Pinning,
+    stack_size: Option<usize>,
+}
+
+impl ThreadPoolBuilder {
+    /// Threads the pool works with, the calling thread included, so the
+    /// pool starts one worker less. Zero counts as one. Defaults to the
+    /// parallelism the system reports.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
+        self
+    }
+
+    /// Where the pool's workers may run. Defaults to [`Pinning::default`]:
+    /// pinned, except on Android and iOS.
+    pub fn pinning(mut self, pinning: Pinning) -> Self {
+        self.pinning = pinning;
+        self
+    }
+
+    /// Stack size of the pool's workers, in bytes. Defaults to what
+    /// [`std::thread::Builder`] uses.
+    pub fn stack_size(mut self, bytes: usize) -> Self {
+        self.stack_size = Some(bytes);
+        self
+    }
+
+    /// Makes the pool. Its threads start as parallel calls need them.
+    pub fn build(self) -> ThreadPool {
+        let amount = self
+            .threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .max(1);
+        ThreadPool {
+            amount,
+            workers: Some(Arc::new(backend::Workers::new(Some(backend::Fixed {
+                threads: amount - 1,
+                pinning: self.pinning,
+                stack_size: self.stack_size,
+            })))),
+        }
+    }
 }
 
 impl ThreadPool {
+    /// A pool of `size` threads, the calling thread included, that owns its
+    /// workers, `size - 1` at most. Zero counts as one.
     pub fn new(size: usize) -> ThreadPool {
+        Self::builder().threads(size).build()
+    }
+
+    /// Starts configuring a pool that owns its workers.
+    pub fn builder() -> ThreadPoolBuilder {
+        ThreadPoolBuilder {
+            threads: None,
+            pinning: Pinning::default(),
+            stack_size: None,
+        }
+    }
+
+    /// A handle for running on up to `size` threads, the calling thread
+    /// included, using the workers shared by the process. Zero counts as
+    /// one. Making and dropping it costs nothing.
+    ///
+    /// See [`set_shared_pinning`] for the pinning of these workers.
+    pub fn shared(size: usize) -> ThreadPool {
         ThreadPool {
             amount: size.max(1),
+            workers: None,
         }
     }
 
@@ -58,17 +147,65 @@ impl ThreadPool {
         self.amount
     }
 
+    fn backend(&self) -> backend::Pool<'_> {
+        match &self.workers {
+            Some(workers) => backend::Pool::Owned(workers),
+            None => backend::Pool::Shared,
+        }
+    }
+
     /// Calls `job` once with every index in `0..thread_count()`, with index 0
     /// on the calling thread.
     ///
-    /// The default native backend makes enough workers available for the
-    /// remaining indices to run concurrently. The Rayon backend schedules
-    /// the remaining indices as tasks on its pool.
+    /// When the pool has a free worker for every other index, the indices
+    /// are left to the workers, so they may wait for one another: an index
+    /// that blocks never keeps another from starting. That is the case for
+    /// a pool that is not in use already, and for a shared pool called from
+    /// outside any other parallel call.
+    ///
+    /// Indices are not promised a thread each beyond that: a worker that is
+    /// done with one index may run another one of the same call. Do not
+    /// keep per-index state in thread-locals.
+    ///
+    /// Otherwise the calling thread runs the indices that no worker has
+    /// started, one after the other. That happens:
+    ///
+    /// - on a pool that owns its workers while some of them are busy: the
+    ///   call is nested in another one on the same pool, or made while
+    ///   another thread uses the pool;
+    /// - on a shared pool called from inside another parallel call, once
+    ///   the process has 64 shared workers or four per core, whichever is
+    ///   more;
+    /// - on a pool that owns its workers when the system refuses to start
+    ///   a thread for it;
+    /// - on targets that cannot start threads (wasm without thread support).
     pub fn parallel_for<'scope, F>(&self, job: F)
     where
         F: 'scope + Fn(usize) + Send + Sync,
     {
-        backend::run_lanes(self.amount, backend::LaneMode::Dedicated, &job);
+        backend::run_lanes(
+            self.backend(),
+            self.amount,
+            backend::LaneMode::Dedicated,
+            &job,
+        );
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        if let Some(workers) = &self.workers {
+            workers.shut_down();
+        }
+    }
+}
+
+impl std::fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("threads", &self.amount)
+            .field("shared", &self.workers.is_none())
+            .finish()
     }
 }
 
@@ -246,7 +383,7 @@ impl<'data, T: Send> ChunksExactMut<'data, T> {
     {
         // `slice` is always a whole number of chunks.
         let chunks = RawChunks::new(self.slice, self.chunk_size);
-        steal::drive(pool.amount, chunks, make_context, f);
+        steal::drive(pool, chunks, make_context, f);
     }
 }
 
@@ -300,7 +437,7 @@ impl<'data, T: Send> ChunksMut<'data, T> {
             return;
         }
         let chunks = RawChunks::new(self.slice, self.chunk_size);
-        steal::drive(pool.amount, chunks, make_context, f);
+        steal::drive(pool, chunks, make_context, f);
     }
 }
 

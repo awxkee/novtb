@@ -33,7 +33,7 @@ pub fn parallel_range<'scope, F>(thread_pool: &ThreadPool, cap: usize, f: F)
 where
     F: 'scope + Fn(usize) + Send + Sync,
 {
-    steal::steal(thread_pool.amount, cap, &|cursor| {
+    steal::steal(thread_pool, cap, &|cursor| {
         while let Some(block) = cursor.next() {
             block.for_each(&f);
         }
@@ -52,7 +52,7 @@ pub fn parallel_range_with_context<'scope, F, C, CF>(
     C: Send,
     CF: Fn() -> C + Send + Sync,
 {
-    steal::steal(thread_pool.amount, cap, &|cursor| {
+    steal::steal(thread_pool, cap, &|cursor| {
         // A thread that starts after the work ran out builds no context.
         let Some(mut block) = cursor.next() else {
             return;

@@ -71,7 +71,7 @@ where
         F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
     {
         let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
-        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
+        steal::drive_zip(pool, slice, chunk_size, self.other, make_context, f);
     }
 }
 
@@ -131,7 +131,7 @@ where
         F: Fn(usize, &mut C, (&'data mut [T], I::Item)) + Sync,
     {
         let (slice, chunk_size) = (self.inner.slice, self.inner.chunk_size);
-        steal::drive_zip(pool.amount, slice, chunk_size, self.other, make_context, f);
+        steal::drive_zip(pool, slice, chunk_size, self.other, make_context, f);
     }
 }
 
@@ -186,7 +186,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn pool(n: usize) -> ThreadPool {
-        ThreadPool { amount: n }
+        ThreadPool::new(n)
     }
 
     // Collect (chunk_index, item) pairs sorted by chunk index.
@@ -293,7 +293,6 @@ mod tests {
         }
     }
 
-    // ── multi-thread: pairing integrity (the core invariant) ─────────────
     //
     // The scheduler runs group-0 on the calling thread while other groups run
     // on worker threads concurrently.  The ORDER in which groups finish is
@@ -338,7 +337,6 @@ mod tests {
         }
     }
 
-    // ── for_each_enumerated: idx must equal chunk position ────────────────
     //
     // The enumerated index is a logical position label, not an execution-order
     // counter.  After sorting by idx, item at position K must equal items[K].
@@ -463,8 +461,6 @@ mod tests {
             assert_eq!(data[i * 2 + 1], (i as u32 + 1) * 10);
         }
     }
-
-    // ── stress ────────────────────────────────────────────────────────────
 
     #[test]
     fn stress_pairing_correct_large() {

@@ -35,6 +35,7 @@
 //! of idling next to a fixed zone. Scheduling is type-erased: callers pass a
 //! `&dyn` lane, which keeps its own specialized per-item loop.
 
+use crate::ThreadPool;
 use crate::backend::{self, LaneMode};
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
@@ -101,13 +102,13 @@ impl Drop for Abort<'_> {
     }
 }
 
-/// Runs `lane` on up to `threads` threads, which share one cursor over
+/// Runs `lane` on up to as many threads as `pool` has, which share one cursor over
 /// `0..len`. Returns when every index was handed out and every lane is done.
-pub(crate) fn steal(threads: usize, len: usize, lane: &(dyn Fn(&Cursor) + Sync)) {
+pub(crate) fn steal(pool: &ThreadPool, len: usize, lane: &(dyn Fn(&Cursor) + Sync)) {
     if len == 0 {
         return;
     }
-    let lanes = threads.clamp(1, len);
+    let lanes = pool.amount.clamp(1, len);
     let grain = if lanes == 1 {
         len
     } else {
@@ -118,7 +119,7 @@ pub(crate) fn steal(threads: usize, len: usize, lane: &(dyn Fn(&Cursor) + Sync))
         lane(&cursor);
         return;
     }
-    backend::run_lanes(lanes, LaneMode::Shared, &|_| {
+    backend::run_lanes(pool.backend(), lanes, LaneMode::Reclaimable, &|_| {
         let abort = Abort(&cursor);
         lane(&cursor);
         std::mem::forget(abort);
@@ -137,13 +138,13 @@ pub(crate) trait Producer: Sync {
 
 /// Visits every item of `producer` once, with its index and the context of
 /// the lane that got it. Each lane builds one context.
-pub(crate) fn drive<P, C, CF, F>(threads: usize, producer: P, make_context: CF, f: F)
+pub(crate) fn drive<P, C, CF, F>(pool: &ThreadPool, producer: P, make_context: CF, f: F)
 where
     P: Producer,
     CF: Fn() -> C + Sync,
     F: Fn(usize, &mut C, P::Item) + Sync,
 {
-    steal(threads, producer.len(), &|cursor| {
+    steal(pool, producer.len(), &|cursor| {
         // A lane that starts after the work ran out builds no context.
         let Some(mut block) = cursor.next() else {
             return;
@@ -235,7 +236,7 @@ impl<'data, T: Send, U: Send> Producer for ZipProducer<'data, '_, T, U> {
 
 /// Pairs chunks of `slice` with items from `other` until either side ends.
 pub(crate) fn drive_zip<'data, T, I, C, CF, F>(
-    threads: usize,
+    pool: &ThreadPool,
     slice: &'data mut [T],
     chunk_size: usize,
     other: I,
@@ -252,7 +253,7 @@ pub(crate) fn drive_zip<'data, T, I, C, CF, F>(
         return;
     }
     let total = slice.len().div_ceil(chunk_size);
-    if threads <= 1 || total == 1 || other.size_hint().1 == Some(1) {
+    if pool.amount <= 1 || total == 1 || other.size_hint().1 == Some(1) {
         let mut context = None;
         for (index, pair) in slice.chunks_mut(chunk_size).zip(other).enumerate() {
             f(index, context.get_or_insert_with(&make_context), pair);
@@ -267,7 +268,7 @@ pub(crate) fn drive_zip<'data, T, I, C, CF, F>(
         chunks: RawChunks::new(slice, chunk_size),
         items: &items,
     };
-    drive(threads, producer, make_context, f);
+    drive(pool, producer, make_context, f);
 }
 
 #[cfg(test)]
