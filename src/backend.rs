@@ -123,7 +123,8 @@ struct State {
     /// Lanes that nobody started a worker for; their callers run the ones
     /// no worker gets to.
     spare: VecDeque<Task>,
-    /// Live worker threads.
+    /// Live worker threads, and those of an owning pool that the call they
+    /// were reserved for is about to start.
     workers: usize,
     /// Workers executing a task.
     busy: usize,
@@ -137,6 +138,15 @@ struct State {
     handles: Vec<JoinHandle<()>>,
 }
 
+/// What [`Pool::provision`] settled for a call.
+struct Provision {
+    /// Whether the lanes go to the `owed` queue.
+    owed: bool,
+    /// Workers reserved in an owning pool, for the call to start with
+    /// [`Workers::start`] once its lanes are queued.
+    start: usize,
+}
+
 /// One `run_lanes` call. Lives on the caller's stack: the caller does not
 /// return or unwind before `remaining` reaches zero, and a lane never touches
 /// the job after its own decrement.
@@ -144,6 +154,19 @@ struct Job {
     lane: *const (dyn Fn(usize) + Sync),
     remaining: AtomicUsize,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl Job {
+    /// Keeps the first panic for the caller to re-raise. Does not unwind.
+    fn fail(&self, payload: Box<dyn Any + Send>) {
+        let mut first = self.panic.lock().unwrap_or_else(|e| e.into_inner());
+        if first.is_none() {
+            *first = Some(payload);
+        } else {
+            drop(first);
+            discard(payload);
+        }
+    }
 }
 
 struct Task {
@@ -169,13 +192,7 @@ impl Task {
         // Nothing may unwind between here and the decrement: the caller
         // would wait forever, or leave while workers still use the job.
         if let Err(payload) = result {
-            let mut first = job.panic.lock().unwrap_or_else(|e| e.into_inner());
-            if first.is_none() {
-                *first = Some(payload);
-            } else {
-                drop(first);
-                discard(payload);
-            }
+            job.fail(payload);
         }
     }
 
@@ -212,38 +229,19 @@ impl Pool<'_> {
         }
     }
 
-    /// Starts one worker thread.
-    fn spawn(&self, state: &mut State) -> io::Result<()> {
-        let builder = std::thread::Builder::new().name("novtb-worker".to_string());
-        // A thread starts with the affinity of the one that starts it, and
-        // this one may be a worker pinned to a single core.
-        let inherited = pinning::unpinned();
-        match *self {
-            Pool::Shared => {
-                let pinning = pinning::shared();
-                builder.spawn(move || SHARED.work(pinning, inherited, Some(IDLE_TIMEOUT)))?;
-            }
-            Pool::Owned(workers) => {
-                let fixed = workers.fixed.as_ref().expect("an owning pool is fixed");
-                let builder = match fixed.stack_size {
-                    Some(size) => builder.stack_size(size),
-                    None => builder,
-                };
-                let (pinning, workers) = (fixed.pinning, Arc::clone(workers));
-                state
-                    .handles
-                    .push(builder.spawn(move || workers.work(pinning, inherited, None))?);
-            }
-        }
-        state.workers += 1;
-        Ok(())
-    }
-
     /// Makes workers available for `queued` more lanes, as far as this kind
     /// of pool goes, and settles whether the caller may leave them all to
-    /// workers. Returns whether the lanes go to the `owed` queue. Fails when
-    /// a call that is owed threads cannot have them.
-    fn provision(&self, state: &mut State, queued: usize, mode: &mut LaneMode) -> io::Result<bool> {
+    /// workers. Fails when a call that is owed threads cannot have them.
+    ///
+    /// Workers of an owning pool are only reserved here. Starting them takes
+    /// long enough that the first ones should find their lanes queued and
+    /// the lock free.
+    fn provision(
+        &self,
+        state: &mut State,
+        queued: usize,
+        mode: &mut LaneMode,
+    ) -> io::Result<Provision> {
         let fixed = self.workers().fixed.as_ref();
         let nested = IN_LANE.get();
         // `owed` lanes are taken first and in order, so with a free worker
@@ -264,16 +262,24 @@ impl Pool<'_> {
             // workers that those calls were refused.
             None => (promised, usize::MAX),
         };
-        while state.workers - state.busy < target && state.workers < limit {
-            if let Err(error) = self.spawn(state) {
-                if error.kind() == ErrorKind::Unsupported {
-                    // No threads here, now or later.
-                    NO_THREADS.store(true, Ordering::Relaxed);
-                } else if fixed.is_none() && !nested && *mode == LaneMode::Dedicated {
-                    return Err(error);
+        let missing = target
+            .saturating_sub(state.workers - state.busy)
+            .min(limit.saturating_sub(state.workers));
+        let mut start = 0;
+        if fixed.is_some() {
+            state.workers += missing;
+            start = missing;
+        } else {
+            for _ in 0..missing {
+                if let Err(error) = spawn_shared(state) {
+                    if error.kind() == ErrorKind::Unsupported {
+                        // No threads here, now or later.
+                        NO_THREADS.store(true, Ordering::Relaxed);
+                    } else if !nested && *mode == LaneMode::Dedicated {
+                        return Err(error);
+                    }
+                    break;
                 }
-                // An owning pool tries again with its next call.
-                break;
             }
         }
         // Short of a worker each, the caller has to be able to run its
@@ -284,8 +290,26 @@ impl Pool<'_> {
         if short || over {
             *mode = LaneMode::Reclaimable;
         }
-        Ok(*mode == LaneMode::Dedicated || (fixed.is_none() && !nested))
+        Ok(Provision {
+            owed: *mode == LaneMode::Dedicated || (fixed.is_none() && !nested),
+            start,
+        })
     }
+}
+
+fn builder() -> std::thread::Builder {
+    std::thread::Builder::new().name("novtb-worker".to_string())
+}
+
+/// Starts one worker of the process-wide set.
+fn spawn_shared(state: &mut State) -> io::Result<()> {
+    // A thread starts with the affinity of the one that starts it, and
+    // this one may be a worker pinned to a single core.
+    let inherited = pinning::unpinned();
+    let pinning = pinning::shared();
+    builder().spawn(move || SHARED.work(pinning, inherited, Some(IDLE_TIMEOUT)))?;
+    state.workers += 1;
+    Ok(())
 }
 
 impl State {
@@ -320,6 +344,65 @@ impl Workers {
     fn state(&self) -> MutexGuard<'_, State> {
         // Nothing panics while holding the lock, lanes run outside of it.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts `count` workers that [`Pool::provision`] reserved in an owning
+    /// pool. Those that the system refuses are given up, and the next call
+    /// tries again; until then callers see to their lanes, see
+    /// [`Workers::short`].
+    ///
+    /// Does not unwind, since the caller's lanes are queued by now. Returns
+    /// the panic of [`std::thread::Builder::spawn`], which it does for some
+    /// stack sizes.
+    fn start(self: &Arc<Self>, count: usize) -> Option<Box<dyn Any + Send>> {
+        let fixed = self.fixed.as_ref().expect("an owning pool is fixed");
+        // See `spawn_shared`.
+        let inherited = pinning::unpinned();
+        let mut handles = Vec::with_capacity(count);
+        let mut panic = None;
+        for _ in 0..count {
+            let (workers, inherited) = (Arc::clone(self), inherited.clone());
+            let pinning = fixed.pinning;
+            let spawned = catch_unwind(AssertUnwindSafe(|| {
+                let builder = match fixed.stack_size {
+                    Some(size) => builder().stack_size(size),
+                    None => builder(),
+                };
+                builder.spawn(move || workers.work(pinning, inherited, None))
+            }));
+            match spawned {
+                Ok(Ok(handle)) => {
+                    handles.push(handle);
+                    continue;
+                }
+                Ok(Err(error)) => {
+                    if error.kind() == ErrorKind::Unsupported {
+                        // No threads here, now or later.
+                        NO_THREADS.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(payload) => panic = Some(payload),
+            }
+            break;
+        }
+        let failed = count - handles.len();
+        let mut state = self.state();
+        state.workers -= failed;
+        state.handles.append(&mut handles);
+        drop(state);
+        if failed != 0 {
+            // Other callers may have counted on these workers.
+            self.done.notify_all();
+        }
+        panic
+    }
+
+    /// Whether an owning pool has fewer free workers than `owed` lanes.
+    /// Calls check for that before they use the queue and workers empty it
+    /// first, so it only happens when reserved workers did not start. The
+    /// lanes might wait forever then, unless their callers run them.
+    fn short(&self, state: &State) -> bool {
+        self.fixed.is_some() && state.workers - state.busy < state.owed.len()
     }
 
     /// Body of a worker thread.
@@ -422,8 +505,8 @@ pub(crate) fn run_lanes(pool: Pool<'_>, lanes: usize, mut mode: LaneMode, lane: 
     state.owed.reserve(queued);
     state.spare.reserve(queued);
     let wake = queued.min(state.idle);
-    let owed = match pool.provision(&mut state, queued, &mut mode) {
-        Ok(owed) => owed,
+    let Provision { owed, start } = match pool.provision(&mut state, queued, &mut mode) {
+        Ok(provision) => provision,
         Err(error) => {
             drop(state);
             panic!("failed to spawn novtb worker: {error}");
@@ -441,6 +524,11 @@ pub(crate) fn run_lanes(pool: Pool<'_>, lanes: usize, mut mode: LaneMode, lane: 
     for _ in 0..wake {
         workers.work.notify_one();
     }
+    if let (Pool::Owned(workers), 1..) = (pool, start) {
+        if let Some(payload) = workers.start(start) {
+            job.fail(payload);
+        }
+    }
 
     let caller = Task {
         job: &job,
@@ -452,7 +540,7 @@ pub(crate) fn run_lanes(pool: Pool<'_>, lanes: usize, mut mode: LaneMode, lane: 
 
     let mut state = workers.state();
     while job.remaining.load(Ordering::Acquire) != 0 {
-        if mode == LaneMode::Reclaimable {
+        if mode == LaneMode::Reclaimable || workers.short(&state) {
             let queue = state.queue(owed);
             let own = queue.iter().position(|t| std::ptr::eq(t.job, &job));
             if let Some(task) = own.and_then(|at| queue.remove(at)) {
