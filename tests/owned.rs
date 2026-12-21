@@ -150,6 +150,52 @@ fn dropping_the_pool_joins_its_threads() {
 }
 
 #[test]
+fn a_new_pool_has_a_thread_for_every_index() {
+    if !threads_available() {
+        return;
+    }
+    within(60, || {
+        for _ in 0..300 {
+            assert_eq!(threads_of(&ThreadPool::new(6)).len(), 6);
+        }
+    });
+}
+
+#[test]
+fn callers_do_the_work_when_threads_do_not_start() {
+    within(60, || {
+        // No system has room for this stack, so no worker ever starts.
+        let pool = ThreadPool::builder()
+            .threads(4)
+            .stack_size(isize::MAX as usize & !0xffff)
+            .build();
+        let work = || {
+            for _ in 0..200 {
+                let ran = AtomicUsize::new(0);
+                pool.parallel_for(|_| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(ran.into_inner(), 4);
+                let sum = AtomicUsize::new(0);
+                parallel_range(&pool, 100, |i| {
+                    sum.fetch_add(i, Ordering::Relaxed);
+                });
+                assert_eq!(sum.into_inner(), 4950);
+            }
+        };
+        work();
+        if threads_available() {
+            // Callers may count on workers that another one fails to start.
+            std::thread::scope(|s| {
+                for _ in 0..6 {
+                    s.spawn(work);
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn nested_calls_stay_on_the_pools_threads() {
     within(60, || {
         let pool = ThreadPool::new(4);

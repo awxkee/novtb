@@ -193,6 +193,7 @@ impl ThreadPool {
 }
 
 impl Drop for ThreadPool {
+    /// Stops the workers that the pool owns and waits until they are gone.
     fn drop(&mut self) {
         if let Some(workers) = &self.workers {
             workers.shut_down();
